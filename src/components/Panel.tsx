@@ -17,6 +17,8 @@ export function useReportHeight(...refs: React.RefObject<HTMLElement | null>[]) 
     const report = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
+        // Still loading: an empty page would fold the panel up.
+        if (!useStore.getState().usage) return;
         const h = Math.ceil(els.reduce((sum, e) => sum + e.getBoundingClientRect().height, 0));
         if (h !== last) {
           last = h;

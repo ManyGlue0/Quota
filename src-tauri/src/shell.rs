@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::page::Page;
 use crate::settings::Prefs;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,16 +123,17 @@ struct AnimState {
 }
 
 pub struct Animator {
-    hwnd: isize,
+    /// 0 while the panel is unloaded (see page.rs); nothing is applied then.
+    hwnd: AtomicIsize,
     st: Mutex<AnimState>,
     wake: Condvar,
     applied: Mutex<[i32; 4]>,
 }
 
 impl Animator {
-    fn new(hwnd: isize, initial: Rect) -> Arc<Self> {
+    fn new(initial: Rect) -> Arc<Self> {
         let me = Arc::new(Self {
-            hwnd,
+            hwnd: AtomicIsize::new(0),
             st: Mutex::new(AnimState {
                 cur: initial.arr(),
                 vel: [0.0; 4],
@@ -148,6 +150,13 @@ impl Animator {
         let worker = me.clone();
         std::thread::Builder::new().name("quota-animator".into()).spawn(move || worker.run()).unwrap();
         me
+    }
+
+    /// Follows another window (0: none), which has none of the old bounds yet.
+    fn set_window(&self, hwnd: isize) {
+        let mut applied = self.applied.lock().unwrap();
+        *applied = [i32::MIN; 4];
+        self.hwnd.store(hwnd, Ordering::SeqCst);
     }
 
     /// Animates towards `target`, keeping current velocity (smooth retargeting).
@@ -177,6 +186,10 @@ impl Animator {
     }
 
     fn apply(&self, r: Rect) {
+        let hwnd = self.hwnd.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return;
+        }
         let px = [r.l.round() as i32, r.t.round() as i32, r.r.round() as i32, r.b.round() as i32];
         {
             let mut last = self.applied.lock().unwrap();
@@ -187,7 +200,7 @@ impl Animator {
         }
         unsafe {
             SetWindowPos(
-                self.hwnd as HWND,
+                hwnd as HWND,
                 std::ptr::null_mut(),
                 px[0],
                 px[1],
@@ -323,7 +336,8 @@ struct State {
 
 pub struct Shell {
     app: AppHandle,
-    hwnd: isize,
+    /// Loads the panel's window when it's needed, unloads it when it isn't.
+    page: OnceLock<Arc<Page>>,
     prefs: Arc<Prefs>,
     anim: Arc<Animator>,
     state: Mutex<State>,
@@ -332,7 +346,6 @@ pub struct Shell {
 }
 
 static CLOSED: AtomicBool = AtomicBool::new(true);
-static SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
 static SHELL: OnceLock<Arc<Shell>> = OnceLock::new();
 
 const OPEN_SPRING: Spring = Spring {
@@ -366,9 +379,38 @@ fn ex_style(hwnd: isize, set: u32, clear: u32) {
 
 impl Shell {
     pub fn install(app: &AppHandle, prefs: Arc<Prefs>) -> Arc<Shell> {
-        let window = app.get_webview_window("main").expect("main window");
-        let hwnd = window.hwnd().expect("hwnd").0 as isize;
-        SHELL_HWND.store(hwnd, Ordering::SeqCst);
+        let placeholder = Rect { l: 0.0, t: 0.0, r: 1.0, b: 1.0 };
+        let shell = Arc::new(Shell {
+            app: app.clone(),
+            page: OnceLock::new(),
+            prefs,
+            anim: Animator::new(placeholder),
+            state: Mutex::new(State {
+                mode: Mode::Closed,
+                content_h: 480.0,
+                prev_foreground: 0,
+                opened_at: Instant::now(),
+                blur_suppressed: false,
+            }),
+            place: Mutex::new(Place::default()),
+        });
+        let _ = SHELL.set(shell.clone());
+        shell
+    }
+
+    /// The panel's window, or 0 while it's unloaded.
+    fn hwnd(&self) -> isize {
+        self.anim.hwnd.load(Ordering::SeqCst)
+    }
+
+    pub fn set_page(&self, page: Arc<Page>) {
+        let _ = self.page.set(page);
+    }
+
+    /// Takes on a freshly built window, still hidden: the edge belongs to
+    /// Holster until something opens the panel. Runs on the window thread,
+    /// which subclassing needs.
+    pub fn attach(&self, hwnd: isize) {
         unsafe {
             let pref = DWMWCP_ROUND;
             DwmSetWindowAttribute(
@@ -381,26 +423,21 @@ impl Shell {
         }
         // Closed: never take focus, never appear in Alt+Tab.
         ex_style(hwnd, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_EX_APPWINDOW);
+        self.anim.set_window(hwnd);
+        self.anim.jump(self.geometry().seed);
+    }
 
-        let placeholder = Rect { l: 0.0, t: 0.0, r: 1.0, b: 1.0 };
-        let shell = Arc::new(Shell {
-            app: app.clone(),
-            hwnd,
-            prefs,
-            anim: Animator::new(hwnd, placeholder),
-            state: Mutex::new(State {
-                mode: Mode::Closed,
-                content_h: 480.0,
-                prev_foreground: 0,
-                opened_at: Instant::now(),
-                blur_suppressed: false,
-            }),
-            place: Mutex::new(Place::default()),
-        });
-        let _ = SHELL.set(shell.clone());
-        // Stays hidden until something opens it: the edge belongs to Holster.
-        shell.anim.jump(shell.geometry().seed);
-        shell
+    /// The window is about to be destroyed.
+    pub fn detach(&self) {
+        self.anim.set_window(0);
+    }
+
+    /// The cursor is on the app's tile: an open is likely, so have the panel
+    /// loaded by then.
+    pub fn wake(&self) {
+        if let Some(page) = self.page.get().cloned() {
+            std::thread::spawn(move || page.wake());
+        }
     }
 
     fn geometry(&self) -> Geometry {
@@ -501,25 +538,32 @@ impl Shell {
 
     /// Unfolds the panel out of the edge and takes focus.
     pub fn open(self: &Arc<Self>) {
+        let Some(page) = self.page.get() else { return };
+        // An unloaded panel is built first.
+        let me = self.clone();
+        page.with(move || me.open_now());
+    }
+
+    fn open_now(self: &Arc<Self>) {
         let from_hidden = {
             let mut st = self.state.lock().unwrap();
             if matches!(st.mode, Mode::Open | Mode::Opening) {
                 drop(st);
                 // Already out: bring it forward (a click on the dock tile).
-                unsafe { PostMessageW(self.hwnd as HWND, WM_TAKE_FOCUS, 0, 0) };
+                unsafe { PostMessageW(self.hwnd() as HWND, WM_TAKE_FOCUS, 0, 0) };
                 return;
             }
             let from_hidden = st.mode == Mode::Closed;
             st.mode = Mode::Opening;
             st.opened_at = Instant::now();
             let fg = unsafe { GetForegroundWindow() } as isize;
-            if fg != self.hwnd {
+            if fg != self.hwnd() {
                 st.prev_foreground = fg;
             }
             from_hidden
         };
         CLOSED.store(false, Ordering::SeqCst);
-        ex_style(self.hwnd, 0, WS_EX_NOACTIVATE);
+        ex_style(self.hwnd(), 0, WS_EX_NOACTIVATE);
         let g = self.geometry();
         if from_hidden {
             self.anim.jump(g.seed);
@@ -530,7 +574,7 @@ impl Shell {
         // Focus has to be taken on the window's own thread (see WM_TAKE_FOCUS):
         // a plain SetForegroundWindow is refused while another app owns the
         // foreground, and without focus there is no blur to close on.
-        unsafe { PostMessageW(self.hwnd as HWND, WM_TAKE_FOCUS, 0, 0) };
+        unsafe { PostMessageW(self.hwnd() as HWND, WM_TAKE_FOCUS, 0, 0) };
         self.anim.animate(g.panel, OPEN_SPRING, Some(self.finish_opening()), None);
     }
 
@@ -568,8 +612,8 @@ impl Shell {
             let prev = me.state.lock().unwrap().prev_foreground;
             // Hand focus back to where it came from (a game, an editor). Done on
             // the window thread, like taking it, so Windows accepts the switch.
-            unsafe { SendMessageW(me.hwnd as HWND, WM_RESTORE_FOCUS, prev as WPARAM, 0) };
-            ex_style(me.hwnd, WS_EX_NOACTIVATE, 0);
+            unsafe { SendMessageW(me.hwnd() as HWND, WM_RESTORE_FOCUS, prev as WPARAM, 0) };
+            ex_style(me.hwnd(), WS_EX_NOACTIVATE, 0);
             CLOSED.store(true, Ordering::SeqCst);
             let g = me.geometry();
             let me2 = me.clone();
@@ -585,6 +629,9 @@ impl Shell {
                         drop(st);
                         me2.hide_window();
                         me2.emit_state();
+                        if let Some(page) = me2.page.get() {
+                            page.rest();
+                        }
                     }
                 })),
             );
@@ -642,20 +689,20 @@ impl Shell {
     }
 
     fn window_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd as HWND) != 0 }
+        unsafe { IsWindowVisible(self.hwnd() as HWND) != 0 }
     }
 
     fn show_window(&self) {
         if !self.window_visible() {
             unsafe {
-                ShowWindow(self.hwnd as HWND, SW_SHOWNOACTIVATE);
-                SetWindowPos(self.hwnd as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                ShowWindow(self.hwnd() as HWND, SW_SHOWNOACTIVATE);
+                SetWindowPos(self.hwnd() as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
 
     fn hide_window(&self) {
-        unsafe { ShowWindow(self.hwnd as HWND, SW_HIDE) };
+        unsafe { ShowWindow(self.hwnd() as HWND, SW_HIDE) };
     }
 
     pub fn suppress_blur(&self, on: bool) {
@@ -680,7 +727,7 @@ impl Shell {
         let me = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            let refocused = unsafe { GetForegroundWindow() } as isize == me.hwnd;
+            let refocused = unsafe { GetForegroundWindow() } as isize == me.hwnd();
             if !refocused && me.may_close_on_blur() {
                 let _ = me.app.emit("shell-blur", ());
             }

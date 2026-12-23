@@ -400,6 +400,10 @@ async fn serve(app: AppHandle) -> std::io::Result<u16> {
             let app = app.clone();
             move || async move {
                 if let Some(core) = app.try_state::<Arc<Core>>() {
+                    // A click is likely next: have the panel loaded by then.
+                    if let Some(shell) = core.try_shell() {
+                        shell.wake();
+                    }
                     let poller = core.poller.clone();
                     poller.look().await;
                 }

@@ -1,5 +1,6 @@
 mod commands;
 mod holster;
+mod page;
 mod prices;
 mod providers;
 mod secrets;
@@ -13,10 +14,11 @@ use std::sync::{Arc, OnceLock};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Theme, WindowEvent};
+use tauri::{AppHandle, Manager, Theme, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+use crate::page::Page;
 use crate::settings::{Prefs, Settings, SettingsStore};
 use crate::shell::Shell;
 use crate::usage::Poller;
@@ -60,6 +62,50 @@ impl Core {
             self.poller.publish();
         }
         self.prices.apply_settings(before, after);
+    }
+}
+
+/// The panel's window comes and goes (see page.rs): built at startup and
+/// whenever it's needed again.
+fn panel_page(app: &AppHandle, shell: &Arc<Shell>, prefs: &Arc<Prefs>) -> Arc<Page> {
+    let (attached, detached, hidden, prefs) = (shell.clone(), shell.clone(), shell.clone(), prefs.clone());
+    let page = Page::new(
+        app,
+        page::Config {
+            label: "main",
+            build: Box::new(|app| page::from_config(app, "main")),
+            attach: Box::new(move |window| prepare_window(window, &attached, &prefs)),
+            detach: Box::new(move || detached.detach()),
+            hidden: Box::new(move || hidden.mode() == shell::Mode::Closed),
+            ask: true,
+        },
+    );
+    shell.set_page(page.clone());
+    page
+}
+
+fn prepare_window(window: &tauri::WebviewWindow, shell: &Arc<Shell>, prefs: &Prefs) {
+    apply_theme(window.app_handle(), &prefs.get().theme);
+    match window.hwnd() {
+        Ok(h) => shell.attach(h.0 as isize),
+        Err(e) => return eprintln!("the panel has no window: {e}"),
+    }
+    let (shell, win) = (shell.clone(), window.clone());
+    window.on_window_event(move |event| match event {
+        WindowEvent::ThemeChanged(_) => apply_material(&win),
+        WindowEvent::Focused(false) => shell.on_blur(),
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            shell.close();
+        }
+        _ => {}
+    });
+}
+
+/// An event for the panel, kept for it while it's unloaded.
+fn tell(app: &AppHandle, event: &str, payload: &str) {
+    if let Some(page) = app.try_state::<Arc<Page>>() {
+        page.tell(event, payload);
     }
 }
 
@@ -131,7 +177,7 @@ fn toggle(core: &Core) {
 }
 
 fn open_settings(app: &AppHandle) {
-    let _ = app.emit("navigate", "settings");
+    tell(app, "navigate", "settings");
     if let Some(core) = app.try_state::<Arc<Core>>() {
         core.open();
     }
@@ -204,24 +250,14 @@ pub fn run() {
 
             // Window: real acrylic behind a transparent webview. Hidden until opened.
             let window = app.get_webview_window("main").expect("main window");
-            apply_theme(&handle, &settings.theme);
             let _ = core.shell.set(Shell::install(&handle, prefs.clone()));
+            let page = panel_page(&handle, core.shell(), &prefs);
+            app.manage(page.clone());
+            page.adopt(&window);
             // Quota lives in Holster's dock: preview, open route, signals.
             holster::start(handle.clone(), &data_dir, &poller.snapshot(), &settings.pinned);
             poller.start();
             prices.start();
-
-            let shell_for_events = core.shell().clone();
-            let window_for_events = window.clone();
-            window.on_window_event(move |event| match event {
-                WindowEvent::ThemeChanged(_) => apply_material(&window_for_events),
-                WindowEvent::Focused(false) => shell_for_events.on_blur(),
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    shell_for_events.close();
-                }
-                _ => {}
-            });
 
             if let Err(e) = register_hotkey(&handle, &settings.hotkey) {
                 eprintln!("{e}");
@@ -231,6 +267,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            page::page_state,
+            page::page_ready,
+            page::page_answer,
             commands::shell_state,
             commands::shell_close,
             commands::shell_set_height,
@@ -247,6 +286,13 @@ pub fn run() {
             commands::update_install,
             commands::prices_status,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Quota");
+        .build(tauri::generate_context!())
+        .expect("error while building Quota")
+        .run(|_, event| {
+            // No window left only means the panel is unloaded. Quitting (the
+            // tray) comes with an exit code.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                api.prevent_exit();
+            }
+        });
 }

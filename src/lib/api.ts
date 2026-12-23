@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { registered } from "./page";
 
 export type MetricKind = "percent" | "money" | "count";
 
@@ -149,7 +150,7 @@ export const api = {
 export function on<T>(event: string, handler: (payload: T) => void): () => void {
   let un: UnlistenFn | null = null;
   let dead = false;
-  listen<T>(event, (e) => handler(e.payload)).then((u) => {
+  registered(listen<T>(event, (e) => handler(e.payload))).then((u) => {
     if (dead) u();
     else un = u;
   });
